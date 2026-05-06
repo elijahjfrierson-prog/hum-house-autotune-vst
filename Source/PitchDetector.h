@@ -64,7 +64,7 @@ public:
             float sum = 0.0f;
             for (int j = 0; j < halfWindow; ++j)
             {
-                int idx0 = wrap(writePos - halfWindow + j);
+                int idx0 = wrap(writePos - windowSize + j);
                 int idx1 = wrap(idx0 + tau);
                 float d  = ring[static_cast<size_t>(idx0)]
                          - ring[static_cast<size_t>(idx1)];

@@ -26,8 +26,11 @@ public:
     void prepare (double sampleRate, int blockSize)
     {
         sr = sampleRate;
+        numChannels = 2;  // default stereo; updated in process()
         detector.prepare(sampleRate, blockSize);
-        shifter.prepare(sampleRate, blockSize);
+        shifters.resize(static_cast<size_t>(numChannels));
+        for (auto& s : shifters)
+            s.prepare(sampleRate, blockSize);
 
         smoothedCorrectionCents = 0.0;
         lockedMidiNote = -1;
@@ -69,9 +72,9 @@ public:
 
     void process (juce::AudioBuffer<float>& buffer)
     {
-        const int numSamples  = buffer.getNumSamples();
-        const int numChannels = buffer.getNumChannels();
-        if (numChannels == 0 || numSamples == 0 || sr <= 0.0)
+        const int numSamples = buffer.getNumSamples();
+        const int numCh     = buffer.getNumChannels();
+        if (numCh == 0 || numSamples == 0 || sr <= 0.0)
             return;
 
         if (!enabled)
@@ -163,15 +166,23 @@ public:
         // --- Pitch Shifting ---
         float shiftRatio = std::pow(2.0f, static_cast<float>(smoothedCorrectionCents) / 1200.0f);
 
-        if (shifter.isNearUnity(shiftRatio))
+        if (std::abs(shiftRatio - 1.0f) < 0.002f)
             return;  // No audible correction needed
 
         float periodSamples = static_cast<float>(sr) / detectedHz;
 
-        for (int ch = 0; ch < numChannels; ++ch)
+        // Ensure we have enough per-channel shifters
+        if (static_cast<int>(shifters.size()) < numCh)
+        {
+            shifters.resize(static_cast<size_t>(numCh));
+            for (auto& s : shifters)
+                s.prepare(sr, numSamples);
+        }
+
+        for (int ch = 0; ch < numCh; ++ch)
         {
             float* data = buffer.getWritePointer(ch);
-            shifter.process(data, numSamples, periodSamples, shiftRatio);
+            shifters[static_cast<size_t>(ch)].process(data, numSamples, periodSamples, shiftRatio);
         }
     }
 
@@ -213,7 +224,8 @@ private:
 
     double sr = 44100.0;
     PitchDetector detector;
-    PitchShifter  shifter;
+    std::vector<PitchShifter> shifters;
+    int numChannels = 2;
 
     // Parameters
     int   rootNote       = 0;        // C

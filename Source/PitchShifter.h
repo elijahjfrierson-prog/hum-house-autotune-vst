@@ -42,6 +42,7 @@ public:
 
         synthPhase = 0.0;
         lastPeriod = static_cast<int>(sr / 200.0);  // default ~200 Hz
+        overlapTail = 0;
         grainWindow.resize(static_cast<size_t>(maxPeriod * 2), 0.0f);
     }
 
@@ -87,19 +88,17 @@ public:
         if (static_cast<int>(outputAccum.size()) < requiredOut)
             outputAccum.resize(static_cast<size_t>(requiredOut), 0.0f);
 
-        // Clear the section we'll write to
-        for (int i = 0; i < numSamples + grainLen; ++i)
-        {
-            if (i < static_cast<int>(outputAccum.size()))
-                outputAccum[static_cast<size_t>(i)] = 0.0f;
-        }
+        // Zero only the region past the carried-over tail
+        int tailLen = overlapTail;
+        for (int i = tailLen; i < requiredOut; ++i)
+            outputAccum[static_cast<size_t>(i)] = 0.0f;
 
         // Synthesis hop = analysis period / shiftRatio
         // (shifting up → shorter hops → higher repetition rate → higher pitch)
         float analysisHop = static_cast<float>(period);
         float synthHop    = analysisHop / std::max(shiftRatio, 0.25f);
 
-        // Place grains via overlap-add
+        // Place grains via overlap-add (additive on top of carried-over tail)
         float synthPos = 0.0f;
         while (static_cast<int>(synthPos) + grainLen < numSamples + grainLen)
         {
@@ -126,9 +125,21 @@ public:
             synthPos += synthHop;
         }
 
-        // Read output
+        // Read output for this block
         for (int i = 0; i < numSamples; ++i)
             data[i] = outputAccum[static_cast<size_t>(i)];
+
+        // Shift tail forward for next block (preserve overlap-add continuity)
+        int newTail = std::min(grainLen, requiredOut - numSamples);
+        if (newTail > 0)
+        {
+            std::copy(outputAccum.begin() + numSamples,
+                      outputAccum.begin() + numSamples + newTail,
+                      outputAccum.begin());
+        }
+        std::fill(outputAccum.begin() + newTail,
+                  outputAccum.begin() + numSamples + newTail, 0.0f);
+        overlapTail = newTail;
     }
 
     // Simpler interface when pitch ratio is very close to 1.0
@@ -150,6 +161,7 @@ private:
 
     double synthPhase = 0.0;
     int lastPeriod = 220;
+    int overlapTail = 0;
 };
 
 } // namespace humtune
