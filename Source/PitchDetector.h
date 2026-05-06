@@ -1,16 +1,22 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include <array>
 #include <cmath>
 #include <vector>
 
 namespace humtune
 {
 
-// High-quality YIN pitch detector with CMND (Cumulative Mean Normalized
-// Difference).  Operates on a ring buffer so detection runs every hop
-// without copying.  Designed for real-time vocal tracking at 44.1–96 kHz.
+// FFT-accelerated normalized-autocorrelation pitch detector.
+//
+// Uses the same core technique as Autotalent / TalentedHack:
+//   1. Window the input with a raised cosine (Hann centered at N/2)
+//   2. Forward FFT → magnitude squared → inverse FFT = autocorrelation
+//   3. Normalize by the autocorrelation of the window itself
+//   4. Peak-pick with parabolic interpolation
+//
+// This runs in O(N log N) instead of the O(N²) brute-force YIN,
+// dramatically reducing CPU on every pitch detection cycle.
 class PitchDetector
 {
 public:
@@ -18,179 +24,277 @@ public:
     {
         sr = sampleRate;
 
-        // Analysis window = 2 × longest expected period.
-        // For A1 ≈ 55 Hz we need ~2 × (sr/55) samples.
-        windowSize = static_cast<int>(sr / 55.0) * 2;
-        halfWindow = windowSize / 2;
+        // Choose FFT size: power of 2 that fits at least 2× longest period
+        // For 55 Hz at 96 kHz → ~3491 samples → next pow2 = 4096
+        int minSize = static_cast<int>(sr / 55.0) * 2 + 1;
+        fftOrder = 0;
+        cbSize = 1;
+        while (cbSize < minSize)
+        {
+            cbSize <<= 1;
+            fftOrder++;
+        }
 
-        // Ring buffer: 4× window for safe wrap-around reads
-        ringSize = windowSize * 4;
-        ring.assign(static_cast<size_t>(ringSize), 0.0f);
-        writePos = 0;
+        corrSize = cbSize / 2 + 1;
 
-        // YIN buffers
-        diffBuf.resize(static_cast<size_t>(halfWindow), 0.0f);
-        cmndBuf.resize(static_cast<size_t>(halfWindow), 0.0f);
+        // Allocate buffers
+        cbi.assign(static_cast<size_t>(cbSize), 0.0f);
+        cbiwr = 0;
 
-        // Median filter history for stability
-        medianHistory.fill(0.0f);
-        medianIdx = 0;
+        fftTimeBuf.assign(static_cast<size_t>(cbSize), 0.0f);
+        fftFreqBuf.assign(static_cast<size_t>(cbSize) + 2, 0.0f);
+
+        // Generate analysis window: raised cosine from N/4 to 3N/4
+        cbWindow.assign(static_cast<size_t>(cbSize), 0.0f);
+        for (int i = 0; i < cbSize / 2; ++i)
+        {
+            cbWindow[static_cast<size_t>(i + cbSize / 4)] =
+                -0.5f * std::cos(4.0f * pi * static_cast<float>(i)
+                                 / static_cast<float>(cbSize - 1)) + 0.5f;
+        }
+
+        // Pre-compute autocorrelation of window for normalization
+        acWinInv.assign(static_cast<size_t>(cbSize), 0.0f);
+        computeWindowAutocorrelation();
+
+        // Create JUCE FFT object
+        fft = std::make_unique<juce::dsp::FFT>(fftOrder);
 
         detectedHz = 0.0f;
-        confidence = 0.0f;
+        conf = 0.0f;
+
+        // Pitch range limits in samples
+        minPeriodSamples = static_cast<int>(sr / 1500.0);  // ~1500 Hz ceiling
+        maxPeriodSamples = static_cast<int>(sr / 55.0);    // ~55 Hz floor
+        if (maxPeriodSamples >= corrSize)
+            maxPeriodSamples = corrSize - 1;
+
+        // Smoothing for stability
+        smoothedHz = 0.0f;
     }
 
-    // Feed samples into the ring buffer.  Call detectPitch() after feeding
-    // at least one block.
+    // Feed one sample into the circular input buffer.
+    void pushSample (float sample)
+    {
+        cbi[static_cast<size_t>(cbiwr)] = sample;
+        cbiwr = (cbiwr + 1) % cbSize;
+    }
+
+    // Feed a block of samples.
     void feedSamples (const float* data, int numSamples)
     {
         for (int i = 0; i < numSamples; ++i)
-        {
-            ring[static_cast<size_t>(writePos)] = data[i];
-            writePos = (writePos + 1) % ringSize;
-        }
+            pushSample(data[i]);
     }
 
-    // Run YIN detection on the most recent windowSize samples.
-    // Returns detected fundamental in Hz (0 if unvoiced).
+    // Run pitch detection. Returns detected fundamental in Hz (0 if unvoiced).
     float detectPitch()
     {
-        if (halfWindow < 4)
+        if (!fft)
             return 0.0f;
 
-        // Step 1 — Difference function
-        for (int tau = 0; tau < halfWindow; ++tau)
+        // Step 1: Window the input and compute autocorrelation via FFT
+        for (int i = 0; i < cbSize; ++i)
         {
-            float sum = 0.0f;
-            for (int j = 0; j < halfWindow; ++j)
-            {
-                int idx0 = wrap(writePos - windowSize + j);
-                int idx1 = wrap(idx0 + tau);
-                float d  = ring[static_cast<size_t>(idx0)]
-                         - ring[static_cast<size_t>(idx1)];
-                sum += d * d;
-            }
-            diffBuf[static_cast<size_t>(tau)] = sum;
+            float windowVal = cbWindow[static_cast<size_t>(i)];
+            float inputVal  = cbi[static_cast<size_t>((cbiwr - i + cbSize) % cbSize)];
+            fftTimeBuf[static_cast<size_t>(i)] = inputVal * windowVal;
         }
 
-        // Step 2 — Cumulative Mean Normalized Difference (CMND)
-        cmndBuf[0] = 1.0f;
-        float runningSum = 0.0f;
-        for (int tau = 1; tau < halfWindow; ++tau)
+        // Forward FFT (JUCE performRealOnlyForwardTransform works in-place)
+        // Copy to freq buf (needs 2x size for JUCE FFT)
+        std::copy(fftTimeBuf.begin(), fftTimeBuf.end(), fftFreqBuf.begin());
+        std::fill(fftFreqBuf.begin() + cbSize, fftFreqBuf.end(), 0.0f);
+        fft->performRealOnlyForwardTransform(fftFreqBuf.data());
+
+        // Magnitude squared (power spectrum)
+        // JUCE stores: [re0, im0, re1, im1, ... reN/2, imN/2]
+        for (int i = 0; i <= cbSize / 2; ++i)
         {
-            runningSum += diffBuf[static_cast<size_t>(tau)];
-            cmndBuf[static_cast<size_t>(tau)] =
-                diffBuf[static_cast<size_t>(tau)]
-                * static_cast<float>(tau)
-                / std::max(runningSum, 1e-12f);
+            float re = fftFreqBuf[static_cast<size_t>(i * 2)];
+            float im = fftFreqBuf[static_cast<size_t>(i * 2 + 1)];
+            fftFreqBuf[static_cast<size_t>(i * 2)]     = re * re + im * im;
+            fftFreqBuf[static_cast<size_t>(i * 2 + 1)] = 0.0f;
         }
 
-        // Step 3 — Absolute threshold search
-        int tauEst = -1;
-        int minTau = std::max(2, static_cast<int>(sr / 1500.0));  // cap at ~1500 Hz
-        int maxTau = std::min(halfWindow - 1,
-                              static_cast<int>(sr / 55.0));       // floor at ~55 Hz
+        // Remove DC
+        fftFreqBuf[0] = 0.0f;
+        fftFreqBuf[1] = 0.0f;
 
-        for (int tau = minTau; tau <= maxTau; ++tau)
-        {
-            if (cmndBuf[static_cast<size_t>(tau)] < yinThreshold)
-            {
-                // Walk to the local minimum
-                while (tau + 1 <= maxTau
-                    && cmndBuf[static_cast<size_t>(tau + 1)]
-                     < cmndBuf[static_cast<size_t>(tau)])
-                    ++tau;
-                tauEst = tau;
-                break;
-            }
-        }
+        // Inverse FFT → autocorrelation
+        fft->performRealOnlyInverseTransform(fftFreqBuf.data());
 
-        // If no dip found, pick the global minimum
-        if (tauEst < 0)
+        // Normalize: divide by autocorrelation at lag 0, clamp to [0, 1]
+        float noiseFloor = 0.05f;
+        float acf0 = std::max(fftFreqBuf[0], noiseFloor);
+        float invAcf0 = 1.0f / acf0;
+
+        fftFreqBuf[0] = 1.0f;
+        for (int i = 1; i < cbSize; ++i)
+            fftFreqBuf[static_cast<size_t>(i)] =
+                std::min(fftFreqBuf[static_cast<size_t>(i)] * invAcf0, 1.0f);
+
+        // Step 2: Peak-picking (MPM-style from TalentedHack)
+        const float* autocorr = fftFreqBuf.data();
+
+        // Skip to first positive region past the first zero crossing
+        int i = 1;
+        while (i < maxPeriodSamples && autocorr[i] >= 0.0f) ++i;
+        while (i < maxPeriodSamples && autocorr[i] <= 0.0f) ++i;
+        if (i < minPeriodSamples) i = minPeriodSamples;
+
+        // Find highest peak above threshold
+        float bestPeakVal = -1.0f;
+        int   bestPeakIdx = -1;
+        float peakThreshold = 0.5f;
+        float currentPeak = 0.0f;
+        int   currentPeakIdx = i;
+        bool  aboveZero = (autocorr[i] > 0.0f);
+
+        while (i < maxPeriodSamples)
         {
-            float best = 999.0f;
-            for (int tau = minTau; tau <= maxTau; ++tau)
+            if (autocorr[i] > 0.0f)
             {
-                if (cmndBuf[static_cast<size_t>(tau)] < best)
+                if (autocorr[i] > currentPeak)
                 {
-                    best = cmndBuf[static_cast<size_t>(tau)];
-                    tauEst = tau;
+                    currentPeak = autocorr[i];
+                    currentPeakIdx = i;
                 }
+                aboveZero = true;
             }
-            if (best > 0.5f)
+            else
             {
-                detectedHz = 0.0f;
-                confidence = 0.0f;
-                return 0.0f;   // Unvoiced
+                if (aboveZero && currentPeak > peakThreshold)
+                {
+                    // Apply window-autocorrelation normalization
+                    float normalizedPeak = currentPeak * acWinInv[static_cast<size_t>(currentPeakIdx)];
+                    if (normalizedPeak > bestPeakVal)
+                    {
+                        bestPeakVal = normalizedPeak;
+                        bestPeakIdx = currentPeakIdx;
+                    }
+
+                    // First peak above threshold is often the fundamental
+                    if (bestPeakIdx > 0 && bestPeakVal > 0.8f)
+                        break;
+                }
+                currentPeak = 0.0f;
+                aboveZero = false;
+            }
+            ++i;
+        }
+
+        // Check last peak if we ended above zero
+        if (aboveZero && currentPeak > peakThreshold)
+        {
+            float normalizedPeak = currentPeak * acWinInv[static_cast<size_t>(currentPeakIdx)];
+            if (normalizedPeak > bestPeakVal)
+            {
+                bestPeakVal = normalizedPeak;
+                bestPeakIdx = currentPeakIdx;
             }
         }
 
-        if (tauEst < 1)
+        if (bestPeakIdx < minPeriodSamples || bestPeakVal < 0.3f)
         {
+            conf = 0.0f;
             detectedHz = 0.0f;
-            confidence = 0.0f;
             return 0.0f;
         }
 
-        // Step 4 — Parabolic interpolation for sub-sample accuracy
-        float betterTau = static_cast<float>(tauEst);
-        if (tauEst > 0 && tauEst < halfWindow - 1)
+        conf = std::min(bestPeakVal, 1.0f);
+
+        // Parabolic interpolation for sub-sample accuracy
+        float betterIdx = static_cast<float>(bestPeakIdx);
+        if (bestPeakIdx > 0 && bestPeakIdx < cbSize - 1)
         {
-            float s0 = cmndBuf[static_cast<size_t>(tauEst - 1)];
-            float s1 = cmndBuf[static_cast<size_t>(tauEst)];
-            float s2 = cmndBuf[static_cast<size_t>(tauEst + 1)];
-            float denom = 2.0f * (2.0f * s1 - s2 - s0);
+            float s0 = autocorr[bestPeakIdx - 1];
+            float s1 = autocorr[bestPeakIdx];
+            float s2 = autocorr[bestPeakIdx + 1];
+            float denom = 2.0f * s1 - s2 - s0;
             if (std::abs(denom) > 1e-9f)
-                betterTau += (s0 - s2) / denom;
+                betterIdx += (s2 - s0) / (2.0f * denom);
         }
 
-        float rawHz = static_cast<float>(sr) / betterTau;
-        confidence = 1.0f - cmndBuf[static_cast<size_t>(tauEst)];
+        float rawHz = static_cast<float>(sr) / betterIdx;
 
-        // Step 5 — Median filter (5-point) for stability
-        medianHistory[static_cast<size_t>(medianIdx)] = rawHz;
-        medianIdx = (medianIdx + 1) % kMedianSize;
+        // Light exponential smoothing for stability (avoids jitter)
+        if (smoothedHz > 20.0f && std::abs(rawHz - smoothedHz) < smoothedHz * 0.15f)
+            smoothedHz = smoothedHz * 0.7f + rawHz * 0.3f;
+        else
+            smoothedHz = rawHz;
 
-        detectedHz = medianFiltered();
+        detectedHz = smoothedHz;
         return detectedHz;
     }
 
-    float getDetectedHz()  const { return detectedHz; }
-    float getConfidence()  const { return confidence; }
+    float getDetectedHz() const { return detectedHz; }
+    float getConfidence() const { return conf; }
+    int   getCbSize()     const { return cbSize; }
 
-    void setThreshold (float t) { yinThreshold = t; }
+    // Expose the circular buffer for the pitch shifter to read from
+    const std::vector<float>& getInputBuffer() const { return cbi; }
+    int getWritePos() const { return cbiwr; }
 
 private:
-    static constexpr int kMedianSize = 5;
+    static constexpr float pi = 3.14159265358979323846f;
 
-    int wrap (int idx) const
+    void computeWindowAutocorrelation()
     {
-        return ((idx % ringSize) + ringSize) % ringSize;
-    }
+        // Autocorrelation of the window function via FFT
+        std::vector<float> tmpTime(static_cast<size_t>(cbSize), 0.0f);
+        std::vector<float> tmpFreq(static_cast<size_t>(cbSize) + 2, 0.0f);
 
-    float medianFiltered() const
-    {
-        std::array<float, kMedianSize> tmp = medianHistory;
-        std::sort(tmp.begin(), tmp.end());
-        return tmp[kMedianSize / 2];
+        // Use a temporary FFT for this one-time computation
+        juce::dsp::FFT tmpFft(fftOrder);
+
+        std::copy(cbWindow.begin(), cbWindow.end(), tmpFreq.begin());
+        tmpFft.performRealOnlyForwardTransform(tmpFreq.data());
+
+        for (int i = 0; i <= cbSize / 2; ++i)
+        {
+            float re = tmpFreq[static_cast<size_t>(i * 2)];
+            float im = tmpFreq[static_cast<size_t>(i * 2 + 1)];
+            tmpFreq[static_cast<size_t>(i * 2)]     = re * re + im * im;
+            tmpFreq[static_cast<size_t>(i * 2 + 1)] = 0.0f;
+        }
+
+        tmpFft.performRealOnlyInverseTransform(tmpFreq.data());
+
+        float acw0 = tmpFreq[0];
+        for (int i = 1; i < cbSize; ++i)
+        {
+            float normalized = tmpFreq[static_cast<size_t>(i)] / acw0;
+            if (normalized > 0.000001f)
+                acWinInv[static_cast<size_t>(i)] = 1.0f / normalized;
+            else
+                acWinInv[static_cast<size_t>(i)] = 0.0f;
+        }
+        acWinInv[0] = 1.0f;
     }
 
     double sr = 44100.0;
-    int windowSize = 0;
-    int halfWindow = 0;
-    int ringSize = 0;
-    int writePos = 0;
+    int fftOrder = 0;
+    int cbSize = 0;       // FFT size = circular buffer size
+    int corrSize = 0;
 
-    std::vector<float> ring;
-    std::vector<float> diffBuf;
-    std::vector<float> cmndBuf;
+    std::unique_ptr<juce::dsp::FFT> fft;
 
-    float yinThreshold = 0.15f;
+    std::vector<float> cbi;           // circular input buffer
+    int cbiwr = 0;                    // write position
+
+    std::vector<float> cbWindow;      // analysis window
+    std::vector<float> acWinInv;      // inverse of window autocorrelation
+
+    std::vector<float> fftTimeBuf;    // scratch for FFT
+    std::vector<float> fftFreqBuf;    // scratch for FFT freq domain
+
+    int minPeriodSamples = 0;
+    int maxPeriodSamples = 0;
+
     float detectedHz = 0.0f;
-    float confidence = 0.0f;
-
-    std::array<float, kMedianSize> medianHistory {};
-    int medianIdx = 0;
+    float conf = 0.0f;
+    float smoothedHz = 0.0f;
 };
 
 } // namespace humtune

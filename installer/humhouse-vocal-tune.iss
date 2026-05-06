@@ -5,7 +5,7 @@
 ; Requires Inno Setup 6+ (https://jrsoftware.org/isinfo.php)
 
 #define MyAppName      "HumHouse Vocal Tune"
-#define MyAppVersion   "1.0.0"
+#define MyAppVersion   "2.0.0"
 #define MyAppPublisher "HumHouse"
 #define MyAppURL       "https://github.com/elijahjfrierson-prog/humhouse-autotune-vst"
 
