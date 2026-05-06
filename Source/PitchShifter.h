@@ -7,161 +7,175 @@
 namespace humtune
 {
 
-// Period-synchronous TD-PSOLA pitch shifter.
+// Sample-by-sample pitch shifter using the Autotalent / Fairbanks technique.
 //
-// Unlike the previous HumHouse implementation that used fixed-size grains
-// (causing phase jumps and metallic artifacts), this engine:
-//   1. Uses detected-period-length grains for seamless splicing
-//   2. Applies Hann windowing per grain for click-free overlap-add
-//   3. Preserves formants by keeping grain shape (spectral envelope) intact
-//      while changing the placement rate
+// Instead of block-based grain placement (which causes phase discontinuities
+// and "grain static"), this shifter:
+//   1. Tracks continuous input and output phase accumulators (0→1 per period)
+//   2. When input phase wraps: captures a fragment from the circular buffer
+//   3. When output phase wraps: places the fragment into the output buffer
+//      using cubic polynomial interpolation and Hann windowing
+//   4. Reads one sample at a time from the output buffer (read-and-clear)
 //
-// The key insight: PSOLA shifts pitch by changing the *rate* at which
-// identical pitch-period grains are placed in the output, NOT by resampling.
-// This inherently preserves formants because each grain's spectral content
-// is untouched.
+// This is the exact same architecture used by Autotalent (Tom Baran, MIT)
+// and TalentedHack, which are the only open-source pitch correctors that
+// produce clean, artifact-free output.
 class PitchShifter
 {
 public:
-    void prepare (double sampleRate, int blockSize)
+    void prepare (int bufferSize, double sampleRate)
     {
         sr = sampleRate;
-        maxBlock = blockSize;
+        N = bufferSize;
 
-        // Analysis buffer: enough for 2 full periods of 55 Hz ≈ 3200 samples @ 48kHz
-        int maxPeriod = static_cast<int>(sr / 55.0) + 1;
-        analysisSize = maxPeriod * 4;
+        // Circular output buffer
+        cbo.assign(static_cast<size_t>(N), 0.0f);
+        cbord = 0;
 
-        analysisRing.assign(static_cast<size_t>(analysisSize), 0.0f);
-        analysisWrite = 0;
+        // Fragment buffer (captured input snippet)
+        frag.assign(static_cast<size_t>(N), 0.0f);
+        fragSize = 0;
 
-        // Output accumulator with overlap
-        int outSize = maxBlock + maxPeriod * 4;
-        outputAccum.assign(static_cast<size_t>(outSize), 0.0f);
-        outputRead = 0;
+        // Hann window (full-length, resampled per fragment)
+        hannWindow.assign(static_cast<size_t>(N), 0.0f);
+        for (int i = 0; i < N; ++i)
+            hannWindow[static_cast<size_t>(i)] =
+                -0.5f * std::cos(2.0f * pi * static_cast<float>(i)
+                                 / static_cast<float>(N)) + 0.5f;
 
-        synthPhase = 0.0;
-        lastPeriod = static_cast<int>(sr / 200.0);  // default ~200 Hz
-        overlapTail = 0;
-        grainWindow.resize(static_cast<size_t>(maxPeriod * 2), 0.0f);
+        // Phase accumulators
+        phaseIn = 0.0;
+        phaseOut = 0.0;
+
+        // Default phase increments (will be updated each detection cycle)
+        inpPhaseInc = 1.0 / (0.01 * sr);   // ~100 Hz default
+        outPhaseInc = inpPhaseInc;
+        phIncFact = 1.0;
     }
 
-    // Process a block of audio in-place.
-    //   detectedPeriodSamples: period length from pitch detector (sr/f0)
-    //   shiftRatio:            target/detected pitch ratio (>1 = shift up)
-    void process (float* data, int numSamples,
-                  float detectedPeriodSamples, float shiftRatio)
+    // Update pitch parameters from the detection cycle.
+    //   inPeriod:  detected input pitch period in seconds (1/f0_in)
+    //   outPeriod: desired output pitch period in seconds (1/f0_out)
+    void setPitchPeriods (double inPeriod, double outPeriod)
     {
-        if (numSamples <= 0)
+        if (inPeriod <= 0.0 || outPeriod <= 0.0)
             return;
 
-        int period = static_cast<int>(detectedPeriodSamples);
-        if (period < 4)
-            period = lastPeriod;
-        else
-            lastPeriod = period;
-
-        int grainLen = period * 2;  // 2-period Hann grain
-
-        // Ensure buffers are large enough
-        if (static_cast<int>(grainWindow.size()) < grainLen)
-            grainWindow.resize(static_cast<size_t>(grainLen), 0.0f);
-
-        // Build Hann window for this grain size
-        for (int i = 0; i < grainLen; ++i)
-        {
-            grainWindow[static_cast<size_t>(i)] =
-                0.5f * (1.0f - std::cos(
-                    juce::MathConstants<float>::twoPi
-                    * static_cast<float>(i) / static_cast<float>(grainLen)));
-        }
-
-        // Feed input into analysis ring
-        for (int i = 0; i < numSamples; ++i)
-        {
-            analysisRing[static_cast<size_t>(analysisWrite)] = data[i];
-            analysisWrite = (analysisWrite + 1) % analysisSize;
-        }
-
-        // Ensure output accumulator is large enough
-        int requiredOut = numSamples + grainLen * 2;
-        if (static_cast<int>(outputAccum.size()) < requiredOut)
-            outputAccum.resize(static_cast<size_t>(requiredOut), 0.0f);
-
-        // Zero only the region past the carried-over tail
-        int tailLen = overlapTail;
-        for (int i = tailLen; i < requiredOut; ++i)
-            outputAccum[static_cast<size_t>(i)] = 0.0f;
-
-        // Synthesis hop = analysis period / shiftRatio
-        // (shifting up → shorter hops → higher repetition rate → higher pitch)
-        float analysisHop = static_cast<float>(period);
-        float synthHop    = analysisHop / std::max(shiftRatio, 0.25f);
-
-        // Place grains via overlap-add (additive on top of carried-over tail)
-        float synthPos = 0.0f;
-        while (static_cast<int>(synthPos) + grainLen < numSamples + grainLen)
-        {
-            int outPos = static_cast<int>(synthPos);
-
-            // Read grain from analysis buffer centered on the current analysis position
-            float analysisPos = synthPos * shiftRatio;
-            int aCenter = ((analysisWrite - numSamples
-                          + static_cast<int>(analysisPos))
-                          % analysisSize + analysisSize) % analysisSize;
-
-            for (int i = 0; i < grainLen; ++i)
-            {
-                int aIdx = ((aCenter - period + i) % analysisSize + analysisSize) % analysisSize;
-                int oIdx = outPos + i;
-                if (oIdx >= 0 && oIdx < static_cast<int>(outputAccum.size()))
-                {
-                    outputAccum[static_cast<size_t>(oIdx)] +=
-                        analysisRing[static_cast<size_t>(aIdx)]
-                        * grainWindow[static_cast<size_t>(i)];
-                }
-            }
-
-            synthPos += synthHop;
-        }
-
-        // Read output for this block
-        for (int i = 0; i < numSamples; ++i)
-            data[i] = outputAccum[static_cast<size_t>(i)];
-
-        // Shift tail forward for next block (preserve overlap-add continuity)
-        int newTail = std::min(grainLen, requiredOut - numSamples);
-        if (newTail > 0)
-        {
-            std::copy(outputAccum.begin() + numSamples,
-                      outputAccum.begin() + numSamples + newTail,
-                      outputAccum.begin());
-        }
-        std::fill(outputAccum.begin() + newTail,
-                  outputAccum.begin() + numSamples + newTail, 0.0f);
-        overlapTail = newTail;
+        double invInpPhasInc = inPeriod * sr;
+        inpPhaseInc = 1.0 / invInpPhasInc;
+        outPhaseInc = 1.0 / (outPeriod * sr);
+        phIncFact = outPhaseInc * invInpPhasInc;
     }
 
-    // Simpler interface when pitch ratio is very close to 1.0
-    bool isNearUnity (float ratio) const
+    // Process one sample. Call this for every sample in the audio callback.
+    //   cbi:   circular input buffer (from PitchDetector or formant buffer)
+    //   cbiwr: current write position in cbi
+    //   N:     size of cbi
+    float processSample (const float* cbi, int cbiwr, int cbSize)
     {
-        return std::abs(ratio - 1.0f) < 0.002f;
+        // Advance phase accumulators
+        phaseIn  += inpPhaseInc;
+        phaseOut += outPhaseInc;
+
+        // When input phase wraps: capture a fragment from N/2 samples ago
+        if (phaseIn >= 1.0)
+        {
+            phaseIn -= 1.0;
+            int center = cbiwr - cbSize / 2;
+            for (int i = -cbSize / 2; i < cbSize / 2; ++i)
+                frag[static_cast<size_t>((i + cbSize) % cbSize)] =
+                    cbi[(i + center + cbSize) % cbSize];
+        }
+
+        // When output phase wraps: place the resampled fragment into output
+        if (phaseOut >= 1.0)
+        {
+            fragSize = fragSize * 2;
+            if (fragSize > cbSize)
+                fragSize = cbSize;
+
+            phaseOut -= 1.0;
+
+            int outCenter = cbord + cbSize / 2;
+
+            // Determine interpolation range
+            int interpLen = static_cast<int>(
+                static_cast<float>(fragSize) / static_cast<float>(std::max(phIncFact, 0.001)));
+            if (interpLen >= cbSize / 2)
+                interpLen = cbSize / 2 - 1;
+            if (interpLen < 1)
+                interpLen = 1;
+
+            for (int i = -interpLen / 2; i < interpLen / 2; ++i)
+            {
+                // Hann window resampled to the interpolation range
+                float tf = hannWindow[static_cast<size_t>(
+                    cbSize / 2 + static_cast<int>(
+                        static_cast<long>(i) * static_cast<long>(cbSize)
+                        / static_cast<long>(interpLen)))];
+
+                // Cubic polynomial interpolation (Hal Chamberlin)
+                float indd = static_cast<float>(phIncFact) * static_cast<float>(i);
+                int ind1 = static_cast<int>(std::floor(indd));
+                int ind0 = ind1 - 1;
+                int ind2 = ind1 + 1;
+                int ind3 = ind1 + 2;
+                float frac = indd - static_cast<float>(ind1);
+
+                float val0 = frag[static_cast<size_t>((ind0 + cbSize) % cbSize)];
+                float val1 = frag[static_cast<size_t>((ind1 + cbSize) % cbSize)];
+                float val2 = frag[static_cast<size_t>((ind2 + cbSize) % cbSize)];
+                float val3 = frag[static_cast<size_t>((ind3 + cbSize) % cbSize)];
+
+                // 3rd-degree polynomial (Neville's method)
+                float vald = 0.0f;
+                vald -= 0.166666667f * val0 * (frac) * (frac - 1.0f) * (frac - 2.0f);
+                vald += 0.5f         * val1 * (frac + 1.0f) * (frac - 1.0f) * (frac - 2.0f);
+                vald -= 0.5f         * val2 * (frac + 1.0f) * (frac) * (frac - 2.0f);
+                vald += 0.166666667f * val3 * (frac + 1.0f) * (frac) * (frac - 1.0f);
+
+                int oIdx = (i + outCenter + cbSize) % cbSize;
+                cbo[static_cast<size_t>(oIdx)] += vald * tf;
+            }
+
+            fragSize = 0;
+        }
+
+        fragSize++;
+
+        // Read one sample from output buffer, then clear it
+        float output = cbo[static_cast<size_t>(cbord)];
+        cbo[static_cast<size_t>(cbord)] = 0.0f;
+        cbord = (cbord + 1) % cbSize;
+
+        return output;
+    }
+
+    // Check if the shift ratio is near unity (no audible correction needed)
+    bool isNearUnity() const
+    {
+        return std::abs(phIncFact - 1.0) < 0.002;
     }
 
 private:
+    static constexpr float pi = 3.14159265358979323846f;
+
     double sr = 44100.0;
-    int maxBlock = 512;
-    int analysisSize = 0;
-    int analysisWrite = 0;
+    int N = 2048;
 
-    std::vector<float> analysisRing;
-    std::vector<float> outputAccum;
-    std::vector<float> grainWindow;
-    int outputRead = 0;
+    std::vector<float> cbo;         // circular output buffer
+    int cbord = 0;                  // output read position
 
-    double synthPhase = 0.0;
-    int lastPeriod = 220;
-    int overlapTail = 0;
+    std::vector<float> frag;        // captured input fragment
+    int fragSize = 0;
+
+    std::vector<float> hannWindow;  // precomputed Hann window
+
+    double phaseIn  = 0.0;         // input phase accumulator (0→1 per period)
+    double phaseOut = 0.0;         // output phase accumulator
+    double inpPhaseInc = 0.0;      // input phase increment per sample
+    double outPhaseInc = 0.0;      // output phase increment per sample
+    double phIncFact   = 1.0;      // ratio outphinc / inphinc
 };
 
 } // namespace humtune
